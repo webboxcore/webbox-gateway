@@ -1,0 +1,23 @@
+[Unit]
+Description=webbox-gateway WireGuard service
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=webbox-gateway
+Group=webbox-gateway
+ExecStart=/usr/local/bin/webbox-gateway --config /etc/webbox-gateway/config.toml
+Restart=on-failure
+RestartSec=3
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/run
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

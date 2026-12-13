@@ -1,92 +1,98 @@
 # webbox-gateway
 
-`webbox-gateway` is an in-development Linux gateway for routing user traffic through a WireGuard VPN. The planned tunnel implementation uses [BoringTun](https://github.com/cloudflare/boringtun), Cloudflare's userspace WireGuard implementation.
+`webbox-gateway` is a Linux WireGuard gateway written in Rust using [BoringTun](https://github.com/cloudflare/boringtun). The intended product lets a user connect to an individual gateway identified by a hostname such as `https://{GUID}.gateway.domain.com`.
 
-The product goal is to let a user reach an individually addressed gateway at:
+WireGuard tunnel traffic uses UDP. The hostname can resolve to the gateway and be used as a WireGuard endpoint with a UDP port (by default, the example config uses `51820`). HTTPS is a separate management or provisioning interface and is not implemented by this service.
 
-```text
-https://{GUID}.gateway.domain.com
-```
+## Current status
 
-The hostname identifies a gateway and can be used by its management or provisioning service. WireGuard tunnel packets use UDP; an HTTPS URL alone does not carry a standard WireGuard tunnel. A WireGuard client can use the same hostname as its endpoint with a UDP port, while HTTPS serves the gateway's web/API interface. The exact port and management behavior are still to be defined.
+The repository now contains a single-peer WireGuard server MVP:
 
-> **Project status:** This repository is currently a Rust binary skeleton. It does not yet implement WireGuard, HTTP, gateway provisioning, packet forwarding, or a Debian service. The sections below describe the intended design and deployment direction, not working features.
+- Processes WireGuard UDP packets with BoringTun.
+- Creates a Linux TUN interface and forwards packets between it and one configured peer.
+- Checks the peer's `allowed_ips` for packets in both directions.
+- Learns and updates a roaming peer's UDP endpoint from authenticated traffic.
+- Supports a TOML config, a `--check-config` validation mode, and Ctrl-C shutdown.
+- Includes an example systemd unit for Debian 13.
 
-## Intended architecture
+Gateway provisioning, GUID/domain management, HTTPS, multiple peers, automatic firewall/NAT setup, and a management API are not implemented yet. The service does not configure Debian's IP forwarding or firewall rules for you.
 
-The gateway is intended to run on Debian 13 Server and consist of these parts:
+## Requirements
 
-- **WireGuard data plane:** BoringTun processes WireGuard handshakes and encrypted UDP packets.
-- **Virtual network interface:** A Linux TUN device carries decrypted IP packets between the tunnel and the host network.
-- **Routing and forwarding:** Linux routing and firewall rules forward permitted traffic. Peer `AllowedIPs` must be enforced for traffic entering and leaving the tunnel.
-- **Gateway identity and management:** A GUID maps a hostname to a gateway configuration and its authorized peers. HTTPS provides the management or provisioning interface; its scope is not implemented yet.
-- **Operations:** A service manager, structured logs, and operational metrics support deployment and troubleshooting without exposing private key material.
+- Linux with `/dev/net/tun` available; the deployment target is Debian 13 Server.
+- Rust toolchain and Cargo to build from source.
+- `CAP_NET_ADMIN` (typically root) to create/configure the TUN interface.
+- A WireGuard client key pair and a configured peer public key.
 
-## Protocol and network model
-
-WireGuard normally transports encrypted packets over UDP. DNS may resolve `{GUID}.gateway.domain.com` to the gateway server, and a client configuration can use that name as its WireGuard endpoint, for example `gateway.domain.com:51820`. HTTPS on TCP is a separate service, usually on port 443, for the web/API interface.
-
-If tunnel traffic must pass through an HTTPS-only connection, standard WireGuard over UDP does not provide that transport. That requirement would need a separately designed transport layer and compatible clients; it is not part of the current plan.
-
-The gateway will need appropriate Linux privileges and network setup to create/configure a TUN interface and enable forwarding. Firewall policy, address allocation, DNS behavior, and whether each GUID runs as an isolated process or as a tenant in a shared service remain design decisions.
-
-## Development
-
-Requirements:
-
-- Rust toolchain compatible with the edition declared in `Cargo.toml` (currently Rust 2024 edition)
-- Cargo
-
-Build and run the current skeleton:
+## Build and run
 
 ```sh
-cargo build
-cargo run
+cargo build --release
+sudo install -D -m 0755 target/release/webbox-gateway /usr/local/bin/webbox-gateway
 ```
 
-At present, running the program prints `Hello, world!`.
+Copy `config.example.toml` to `/etc/webbox-gateway/config.toml`, edit it, and create the gateway private key file. The key file must contain a standard base64-encoded 32-byte WireGuard private key and be mode `0600`:
 
-## Planned configuration
+```sh
+sudo install -d -m 0700 /etc/webbox-gateway
+umask 077
+wg genkey > /tmp/webbox-gateway-private.key
+sudo install -m 0600 /tmp/webbox-gateway-private.key /etc/webbox-gateway/private.key
+```
 
-The runtime configuration format has not been implemented or finalized. The initial design is expected to cover:
+Set `private_key_file` and `peer.public_key` in the TOML file. Validate config and keys before starting:
 
-- Gateway GUID and public hostname
-- WireGuard UDP listen address and port
-- Tunnel interface name, address range, and MTU
-- Gateway private key and peer public keys
-- Per-peer allowed IPs and assigned tunnel addresses
-- Forwarding and route policy
-- HTTPS/API listener settings, if the management service is hosted by this project
+```sh
+sudo webbox-gateway --config /etc/webbox-gateway/config.toml --check-config
+sudo webbox-gateway --config /etc/webbox-gateway/config.toml
+```
 
-Secrets should be supplied through protected files or a secret-management mechanism, not committed to the repository or written to logs. Configuration validation should reject invalid keys, conflicting routes, and unsafe or inconsistent network settings before the service starts.
+The program refuses a private key file that is readable by group or other users. Avoid putting private keys directly in TOML, command arguments, or logs.
 
-## Debian 13 deployment direction
+The peer's `allowed_ips` are the client tunnel addresses/routes the gateway associates with that peer. For the example network, configure the client with `Address = 10.66.0.2/32`, the server's public key, and `Endpoint = {GUID}.gateway.domain.com:51820`. Client-side `AllowedIPs` determine what traffic the client sends through the VPN.
 
-Deployment documentation will be completed as the implementation takes shape. A production installation is expected to require:
+## Debian 13 network setup
 
-1. A Debian 13 host with a reachable public address and DNS for the gateway hostname(s).
-2. Firewall rules allowing the chosen HTTPS TCP port and WireGuard UDP port.
-3. Linux IP forwarding and routing/firewall configuration appropriate to the selected traffic policy.
-4. A TLS certificate covering the HTTPS hostname scheme, likely through a wildcard certificate or automated per-hostname issuance.
-5. Protected configuration and key storage, plus a system service for startup, restart, and shutdown handling.
+The service only creates the TUN interface and moves IP packets between it and the WireGuard peer. For a full-tunnel client that exits through the Debian host, an administrator must also:
 
-Exact commands, service files, port defaults, and certificate procedures will be documented once those choices are implemented and verified.
+1. Resolve the gateway hostname to the server's public IP and allow inbound UDP `51820` (or the configured UDP port) through any cloud and host firewalls.
+2. Enable IPv4 forwarding, and IPv6 forwarding if IPv6 is routed.
+3. Configure firewall forwarding from the TUN interface to the WAN interface and return traffic back to TUN.
+4. Add source NAT/masquerading for client addresses if the upstream network does not route the tunnel subnet back through this server.
 
-## Security considerations
+The service intentionally does not install or modify firewall/NAT rules. Configure and review those rules for your host's interface names and security policy. HTTPS on TCP `443` needs a separate HTTP service and TLS termination layer.
 
-- Treat WireGuard private keys and provisioning credentials as secrets.
-- Authorize each GUID and peer before returning configuration or allowing management actions.
-- Enforce peer address restrictions and gateway route policy; do not assume a peer-supplied address is trustworthy.
-- Avoid logging private keys, full client configurations, or other secret material.
-- Apply resource limits and validate packet and configuration input at system boundaries.
+## systemd
 
-## Roadmap
+`deploy/webbox-gateway.service` is an example unit. Before installing it, create a dedicated `webbox-gateway` system user and group, install the binary at `/usr/local/bin/webbox-gateway`, and ensure that account can read the configuration and private key. Then install and start the unit:
 
-1. Specify gateway identity, provisioning, peer lifecycle, address allocation, and routing behavior.
-2. Implement a single-gateway BoringTun UDP endpoint and TUN packet path.
-3. Add validated configuration, peer management, and Linux forwarding setup.
-4. Add HTTPS management/provisioning and GUID-to-gateway routing.
-5. Package for Debian 13 with service configuration, operational visibility, and deployment instructions.
+```sh
+sudo install -m 0644 deploy/webbox-gateway.service /etc/systemd/system/webbox-gateway.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now webbox-gateway
+sudo systemctl status webbox-gateway
+```
+
+The unit grants only `CAP_NET_ADMIN`, which is needed to create/configure the TUN interface. Adjust paths if you install elsewhere.
+
+## Configuration
+
+See [`config.example.toml`](config.example.toml) for a complete example. Required fields:
+
+| Field | Meaning |
+| --- | --- |
+| `listen` | UDP socket address for WireGuard packets |
+| `interface` | Linux TUN interface name (up to 15 characters) |
+| `address` | Gateway tunnel interface address in CIDR notation |
+| `private_key_file` | Path to a mode-0600 base64 private key file |
+| `peer.public_key` | Base64-encoded peer public key |
+| `peer.allowed_ips` | One or more CIDRs assigned/routed through the peer |
+
+Optional fields are `mtu` (default `1420`), `peer.endpoint` (initial endpoint for a fixed peer), and `peer.persistent_keepalive` (seconds). Without an endpoint, the service learns it from the first authenticated peer packet.
+
+## Logging
+
+The service writes structured logs to stderr. Set `RUST_LOG=debug` for packet-drop diagnostics. Packet contents and keys are not logged.
 
 ## License
 

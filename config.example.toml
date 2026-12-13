@@ -1,0 +1,25 @@
+# Bind address for encrypted WireGuard UDP packets.
+listen = "0.0.0.0:51820"
+
+# Linux TUN interface and the gateway's address on the tunnel network.
+interface = "wbg0"
+address = "10.66.0.1/24"
+mtu = 1420
+
+# Store a standard base64-encoded 32-byte WireGuard private key in a file
+# readable only by the service account (chmod 0600).
+private_key_file = "/etc/webbox-gateway/private.key"
+
+[peer]
+# Standard base64-encoded 32-byte client public key.
+public_key = "REPLACE_WITH_CLIENT_PUBLIC_KEY_BASE64"
+
+# Optional initial client endpoint. Omit for roaming clients; the gateway
+# learns/updates the endpoint from authenticated incoming WireGuard packets.
+endpoint = "198.51.100.25:51820"
+
+# Client tunnel addresses. These must match the client's tunnel address.
+allowed_ips = ["10.66.0.2/32"]
+
+# Optional WireGuard persistent keepalive interval in seconds.
+persistent_keepalive = 25
